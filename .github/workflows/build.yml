@@ -32,11 +32,11 @@ jobs:
         run: |
           foreach ($app in "Dusk", "Mono", "Ward") {
             $l = $app.ToLower()
-            Push-Location $app
+            $src = Join-Path $PWD $app
             python -m PyInstaller --noconfirm --noconsole --onefile --name $app `
-              --icon "$l.png" --add-data "$l.png;." --distpath ..\dist --workpath ..\build\$app --specpath ..\build "$l.py"
+              --icon "$src\$l.png" --add-data "$src\$l.png;." `
+              --distpath dist --workpath "build\$app" --specpath build "$src\$l.py"
             if ($LASTEXITCODE -ne 0) { exit 1 }
-            Pop-Location
           }
           Get-ChildItem dist
       - name: Smoke test (each exe starts and keeps running)
