@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.pyc
+
+# PyInstaller output
+build/
+dist/
+*.spec
+
+# Personal / runtime files: each app writes its settings (and Ward its log) next to itself
+dusk.json
+mono.json
+ward.json
+ward.log
+ward.log.1
+*.lnk
+*.bak
+
+# Built exes copied into the Storm Toolkit folder
+*.exe
