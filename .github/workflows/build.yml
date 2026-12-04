@@ -26,14 +26,14 @@ jobs:
       - name: Install build tools
         run: python -m pip install pyinstaller pillow
       - name: Syntax check
-        run: python -m py_compile Dusk/dusk.py Mono/mono.py Ward/ward.py
+        run: python -m py_compile truly_link.py Dusk/dusk.py Mono/mono.py Ward/ward.py
       - name: Build the exes
         shell: pwsh
         run: |
           foreach ($app in "Dusk", "Mono", "Ward") {
             $l = $app.ToLower()
             $src = Join-Path $PWD $app
-            python -m PyInstaller --noconfirm --noconsole --onefile --name $app `
+            python -m PyInstaller --noconfirm --noconsole --onefile --name $app --paths "$PWD" `
               --icon "$src\$l.png" --add-data "$src\$l.png;." `
               --distpath dist --workpath "build\$app" --specpath build "$src\$l.py"
             if ($LASTEXITCODE -ne 0) { exit 1 }
@@ -55,12 +55,65 @@ jobs:
             Start-Sleep -Seconds 2
           }
           if ($failed) { Write-Error ("Exited early: " + ($failed -join ", ")); exit 1 }
+      - name: Truly test (background start, commands, wrong secret, quit)
+        shell: pwsh
+        run: |
+          # A stand-in Truly folder beside the apps' folder, like Projects\Truly beside Projects\Storm Toolkit
+          New-Item -ItemType Directory -Force truly-test\Truly\connections | Out-Null
+          $tests = @{
+            Dusk = @{ port = 47651; calls = @(@("status", "{}"), @("dim", '{"percent": 30}'), @("status", "{}"), @("turn_off", "{}")) }
+            Mono = @{ port = 47653; calls = @(@("status", "{}"), @("set_look", '{"look": "sepia", "strength": 80}'), @("add_game", '{"exe": "test-game.exe"}'), @("remove_game", '{"game": "test-game.exe"}'), @("set_mode", '{"mode": "off"}')) }
+            Ward = @{ port = 47652; calls = @(@("status", "{}"), @("recent_blocks", "{}"), @("arm", "{}"), @("disarm", "{}")) }
+          }
+          $failed = @()
+          foreach ($app in "Dusk", "Mono", "Ward") {
+            $dir = "truly-test\$app"
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            Copy-Item "dist\$app.exe" $dir
+            $exe = (Resolve-Path "$dir\$app.exe").Path
+            # first run writes the connection file; Truly then starts the app the way the file says
+            $p = Start-Process -FilePath $exe -ArgumentList "--truly-background" -WorkingDirectory $dir -PassThru
+            $file = "truly-test\Truly\connections\$($app.ToLower())\truly-connection.toml"
+            for ($i = 0; $i -lt 30 -and -not (Test-Path $file); $i++) { Start-Sleep -Milliseconds 500 }
+            if (-not (Test-Path $file)) { $failed += "$app (no connection file)"; continue }
+            $toml = Get-Content $file -Raw
+            Write-Host "---- $app connection file (secret hidden)"
+            Write-Host ($toml -replace 'secret = "[^"]+"', 'secret = "(hidden)"')
+            $secret = [regex]::Match($toml, 'secret = "([^"]+)"').Groups[1].Value
+            if ($secret.Length -lt 24) { $failed += "$app (short secret)" }
+            if ($toml -notmatch [regex]::Escape(($exe -replace '\\', '/'))) { $failed += "$app (start path)" }
+            $url = "http://127.0.0.1:$($tests[$app].port)"
+            $h = @{ 'X-Truly-Secret' = $secret }
+            try {
+              $ok = $false
+              for ($i = 0; $i -lt 30 -and -not $ok; $i++) {
+                try { $ok = (Invoke-RestMethod "$url/truly/v1/health" -Headers $h -TimeoutSec 2).ok } catch { Start-Sleep -Milliseconds 500 }
+              }
+              if (-not $ok) { throw "no health answer" }
+              foreach ($c in $tests[$app].calls) {
+                $body = '{"truly_connection": 1, "request_id": "ci", "action": "' + $c[0] + '", "args": ' + $c[1] + '}'
+                $r = Invoke-RestMethod "$url/truly/v1/actions/$($c[0])" -Method Post -Headers $h -Body $body -ContentType 'application/json' -TimeoutSec 15
+                Write-Host "$app $($c[0]): $($r | ConvertTo-Json -Compress)"
+                if (-not $r.ok) { throw "$($c[0]) failed: $($r.error)" }
+              }
+              $bad = $false
+              try { Invoke-RestMethod "$url/truly/v1/health" -Headers @{ 'X-Truly-Secret' = 'wrong-secret' } | Out-Null; $bad = $true } catch { }
+              if ($bad) { throw "a wrong secret was accepted" }
+              $q = Invoke-RestMethod "$url/truly/v1/quit" -Method Post -Headers $h -Body '{"truly_connection": 1, "reason": "idle"}' -ContentType 'application/json'
+              Write-Host "$app quit: $($q | ConvertTo-Json -Compress)"
+              if (-not $p.WaitForExit(10000)) { throw "didn't close within 10 s of quit" }
+              Write-Host "$app passed."
+            } catch { $failed += "$app ($_)" }
+            Get-Process $app -ErrorAction SilentlyContinue | Stop-Process -Force
+            Start-Sleep -Seconds 1
+          }
+          if ($failed) { Write-Error ("Truly test failed: " + ($failed -join ", ")); exit 1 }
       - uses: actions/upload-artifact@v4
         with:
           name: storm-toolkit-exes
           path: dist/*.exe
       - name: Publish release
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}

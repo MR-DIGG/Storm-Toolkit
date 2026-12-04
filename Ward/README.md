@@ -59,6 +59,28 @@ Ward asks politely first (the same as clicking ✕). If the window is still ther
 - `"hide"`: always just hide it.
 - `"none"`: ask once and leave it at that.
 
+## Truly
+
+Truly (Ian's offline assistant) can use Ward without its panel popping up. The first time Ward runs, it writes
+`connections\ward\truly-connection.toml` into Truly's folder (the `Truly` folder beside the toolkit's folder, or
+`"truly_folder"` in `ward.json`), with a random secret made on this PC. Ian switches the connection on in Truly's
+dashboard (Tools → Connected apps). Ward answers Truly on `http://127.0.0.1:47652`, and only with the right secret.
+
+When Truly needs Ward and it isn't running, she starts it with `--truly-background`: no panel, and disarmed until she asks. Truly
+doesn't close Ward on her own after it's been idle, because Ward is what keeps blocking new windows. If she asks it to close, it does,
+unless it's armed.
+
+| Command | What it does | Effect |
+|---|---|---|
+| `status` | Armed or not, and how many windows it has blocked | looks |
+| `recent_blocks` (count) | The latest windows Ward closed, from `ward.log` | looks |
+| `arm` | Arms Ward: what's open now is allowed, anything new is closed | changes |
+| `disarm` | New windows open normally again | changes |
+| `allow_program` (exe) | Always lets one program through | changes |
+| `show_panel` | Opens Ward's panel | adds |
+
+Truly's own windows (`Truly.exe`) are never blocked.
+
 ## Limits
 
 - Ward can't see programs running as Administrator unless Ward itself is started as Administrator.
