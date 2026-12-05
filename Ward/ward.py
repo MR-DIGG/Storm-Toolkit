@@ -17,6 +17,9 @@ Hotkeys (work from anywhere):
 Never blocked: Ward itself, Storm, Dusk, Mono, Task Manager, and the Windows shell (Start, Alt+Tab, menus, tooltips,
 notifications). Edit "allow" in ward.json to add more programs.
 Launching Ward again while it runs just brings the panel back.
+
+Truly (Ian's assistant) can use Ward too, and her own windows are never blocked: see truly_link.py and the README.
+Started with --truly-background, Ward shows no panel and starts disarmed, then does what Truly asks.
 """
 from __future__ import annotations
 
@@ -41,6 +44,11 @@ ICON_PATH = APP_DIR / "ward.png"
 if not ICON_PATH.exists() and hasattr(sys, "_MEIPASS"):   # the exe carries its own copy of the icon
     ICON_PATH = Path(sys._MEIPASS) / "ward.png"
 PORT = 47642            # localhost-only single-instance port (Dusk uses 47641)
+TRULY_PORT = 47652      # Truly's requests (127.0.0.1 only); Storm 47650, Dusk 47651, Mono 47653
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # truly_link.py sits at the repo root
+import truly_link as tl  # noqa: E402
+BACKGROUND = tl.background_mode()
 
 GRACE_S = 0.8           # how long a window gets to obey WM_CLOSE before Ward gets firmer
 TICK_MS = 250           # escalation check
@@ -55,7 +63,7 @@ DEFAULTS = {
     # Programs whose windows are always allowed (lower-case exe names).
     "allow": ["taskmgr.exe", "lockapp.exe", "logonui.exe", "consent.exe", "credentialuibroker.exe"],
     # Any process that owns a window with one of these exact titles is trusted (Storm, Dusk, …).
-    "trust_titles": ["Storm Hive", "Storm Desktop", "Dusk", "Ward", "Mono"],
+    "trust_titles": ["Storm Hive", "Storm Desktop", "Dusk", "Ward", "Mono", "Truly"],
     # Dialogs (Save As, Open, prompts) of windows that were already open are allowed.
     "allow_dialogs": True,
     # A window that ignores the close request:  "auto" = end its program if that program has no other
@@ -154,7 +162,8 @@ SYSTEM_EXES = {
     "startmenuexperiencehost.exe", "shellexperiencehost.exe", "textinputhost.exe", "ctfmon.exe",
     "lockapp.exe", "logonui.exe", "shellhost.exe",
 }
-NEVER_KILL = SYSTEM_EXES | {
+TRUSTED_EXES = {"truly.exe"}       # Ian's assistant: never blocked, whatever ward.json says
+NEVER_KILL = SYSTEM_EXES | TRUSTED_EXES | {
     "explorer.exe", "svchost.exe", "applicationframehost.exe", "conhost.exe", "openconsole.exe",
     "sihost.exe", "runtimebroker.exe", "taskmgr.exe", "pythonw.exe", "python.exe",
 }
@@ -266,15 +275,16 @@ def write_log(line: str) -> None:
 
 # ───────────────────────────── single instance ─────────────────────────────
 
-def claim_instance() -> socket.socket | None:
+def claim_instance(poke: bool = True) -> socket.socket | None:
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.bind(("127.0.0.1", PORT))
         return s
     except OSError:
         s.close()
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as c:
-            c.sendto(b"show", ("127.0.0.1", PORT))
+        if poke:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as c:
+                c.sendto(b"show", ("127.0.0.1", PORT))
         return None
 
 
@@ -408,7 +418,7 @@ class Guard(threading.Thread):
         if class_name(hwnd) in SYSTEM_CLASSES:
             return "ignore", pid
         exe = self._exe(pid)
-        if exe in SYSTEM_EXES or exe in self.cfg["allow"]:
+        if exe in SYSTEM_EXES or exe in TRUSTED_EXES or exe in self.cfg["allow"]:
             return "allow", pid
         title = window_text(hwnd)
         if is_cloaked(hwnd):
@@ -543,11 +553,12 @@ class Ward:
         threading.Thread(target=self._listen, daemon=True).start()
         write_log(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  started")
         self.armed = False
-        if self.s.get("armed", True):
+        if self.s.get("armed", True) and not BACKGROUND:     # started by Truly: stay disarmed until she asks
             self.arm()
         self._refresh()
-        if not self.s["panel"]:
+        if not self.s["panel"] or BACKGROUND:
             self.root.withdraw()
+        self.truly = self._truly_link()
         self.root.after(100, self._poll)
 
     # -- panel ----------------------------------------------------------------------------------
@@ -688,6 +699,7 @@ class Ward:
     def quit(self):
         write_log(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  quit     ({self.guard.blocked_count} blocked)")
         save_settings(self.s)
+        self.truly.stop()
         self.guard.stop()
         self.hk.stop()
         try:
@@ -696,8 +708,92 @@ class Ward:
             pass
         self.root.destroy()
 
+    # -- Truly ------------------------------------------------------------------------------------
+    def _truly_link(self) -> tl.Link:
+        A, Arg = tl.Action, tl.Arg
+        acts = [
+            A("status", "Says whether Ward is armed and how many new windows it has blocked.", "look",
+              self._t_status, timeout_s=5),
+            A("recent_blocks", "Lists the windows Ward closed most recently, from its log.", "look",
+              self._t_recent, {"count": Arg("number", False, "how many lines (default 15, at most 100)", 15)},
+              timeout_s=5),
+            A("arm", "Arms Ward: every window open right now stays allowed, and any new window is closed the "
+              "moment it appears.", "change", self._t_arm, timeout_s=5),
+            A("disarm", "Disarms Ward: new windows open normally again.", "change", self._t_disarm, timeout_s=5),
+            A("allow_program", "Always lets one program's windows through, even while Ward is armed.", "change",
+              self._t_allow, {"exe": Arg("text", True, "the program's file name, e.g. notepad.exe")}, timeout_s=5),
+            A("show_panel", "Opens Ward's panel on screen.", "make", self._t_panel, timeout_s=5),
+        ]
+        link = tl.Link("ward", "Ward",
+                       "Blocks new windows: while armed, the windows already open stay and any new one is closed "
+                       "as it appears (logged to ward.log). Truly's own windows are never blocked.",
+                       TRULY_PORT, acts, app_dir=APP_DIR,
+                       start=sys.executable if getattr(sys, "frozen", False) else None,
+                       start_wait_s=15, close_after_idle_s=0,     # Truly leaves Ward running: it holds the guard
+                       truly_dir=str(self.s.get("truly_folder") or ""), on_quit=self._truly_quit)
+        if link.install():
+            link.serve()
+        return link
+
+    def _t_state(self) -> str:
+        n = self.guard.blocked_count
+        return (f"Ward is armed: new windows are closed ({len(self.guard.allowed)} windows were allowed when it "
+                f"was armed). " if self.armed else "Ward is disarmed: windows open normally. ") + \
+            f"{n} window{'s' if n != 1 else ''} blocked since Ward started."
+
+    def _t_status(self, a):
+        return ("Armed" if self.armed else "Disarmed") + f", {self.guard.blocked_count} blocked", self._t_state()
+
+    def _t_recent(self, a):
+        n = int(min(100, max(1, a.get("count") or 15)))
+        try:
+            lines = LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            lines = []
+        hits = [ln for ln in lines if any(f"  {w} " in ln for w in ("closed", "ended", "hidden"))][-n:]
+        if not hits:
+            return "Nothing blocked yet", "Ward's log has no blocked windows yet. " + self._t_state()
+        return f"Last {len(hits)} blocked windows", "Newest last (time, what Ward did, program, title):\n" + \
+            "\n".join(hits)
+
+    def _t_arm(self, a):
+        was = self.armed
+        self.arm()
+        return "Ward armed", self._t_state() + (" (It was already armed; the allowed set is now what's open "
+                                                 "right now.)" if was else " disarm turns it off.")
+
+    def _t_disarm(self, a):
+        if not self.armed:
+            return "Ward was already disarmed", self._t_state()
+        self.disarm()
+        return "Ward disarmed", self._t_state() + " arm turns it back on."
+
+    def _t_allow(self, a):
+        exe = a["exe"].strip().strip('"').replace("/", "\\").split("\\")[-1].lower()
+        if not exe:
+            raise tl.Failed("give the program's file name, like notepad.exe")
+        if not exe.endswith(".exe"):
+            exe += ".exe"
+        if exe in self.s["allow"]:
+            return f"{exe} was already allowed", f"{exe} is already on Ward's always-allowed list."
+        self.s["allow"].append(exe)
+        self._save_soon()
+        return f"Always allowing {exe}", (f"{exe} is now always allowed, even while Ward is armed. To undo it, take "
+                                          f"it out of \"allow\" in ward.json.")
+
+    def _t_panel(self, a):
+        self.show_panel()
+        return "Opened Ward's panel", "Ward's panel is open on screen (Ctrl+Alt+Shift+W hides it)."
+
+    def _truly_quit(self, reason: str):
+        if self.armed:
+            return False, "Ward is staying open because it's armed (disarm first to close it)."
+        self.root.after(300, self.quit)
+        return True, "Ward is closing."
+
     # -- background chores ----------------------------------------------------------------------
     def _poll(self):
+        self.truly.pump()
         changed = False
         while True:
             try:
@@ -740,7 +836,7 @@ class Ward:
 
 
 def main():
-    sock = claim_instance()
+    sock = claim_instance(poke=not BACKGROUND)
     if sock is None:
         return
     Ward(sock).run()

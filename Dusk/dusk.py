@@ -16,6 +16,9 @@ Hotkeys (work from anywhere):
     Ctrl+Alt+Shift+D    show / hide this panel
 
 Launching Dusk again while it runs just brings the panel back.
+
+Truly (Ian's assistant) can use Dusk too: see truly_link.py and the README. Started with --truly-background,
+Dusk shows no panel and starts with the screen undimmed, then does what Truly asks.
 """
 from __future__ import annotations
 
@@ -38,6 +41,11 @@ ICON_PATH = APP_DIR / "dusk.png"
 if not ICON_PATH.exists() and hasattr(sys, "_MEIPASS"):   # the exe carries its own copy of the icon
     ICON_PATH = Path(sys._MEIPASS) / "dusk.png"
 PORT = 47641            # localhost-only; a second launch tells the first one to show its panel
+TRULY_PORT = 47651      # Truly's requests (127.0.0.1 only); Storm 47650, Ward 47652, Mono 47653
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # truly_link.py sits at the repo root
+import truly_link as tl  # noqa: E402
+BACKGROUND = tl.background_mode()
 
 MAX_DIM = 0.90          # never fully black: you can always see enough to turn it off
 STEP = 0.05
@@ -127,7 +135,7 @@ def save_settings(s: dict) -> None:
 
 # ───────────────────────────── single instance ─────────────────────────────
 
-def claim_instance() -> socket.socket | None:
+def claim_instance(poke: bool = True) -> socket.socket | None:
     """Bind the localhost port. If another Dusk already holds it, poke it to show its panel."""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
@@ -135,8 +143,9 @@ def claim_instance() -> socket.socket | None:
         return s
     except OSError:
         s.close()
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as c:
-            c.sendto(b"show", ("127.0.0.1", PORT))
+        if poke:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as c:
+                c.sendto(b"show", ("127.0.0.1", PORT))
         return None
 
 
@@ -302,6 +311,8 @@ class Dusk:
 
         self.veil = Veil(self.root)
         self.veil.after_raise = self._panel_on_top
+        if BACKGROUND:
+            self.s["on"] = False            # started by Truly: don't dim until she asks
         self.target = self.s["level"] if self.s["on"] else 0.0
         self._fade_from, self._fade_t0, self._fading = 0.0, 0.0, False
 
@@ -318,8 +329,9 @@ class Dusk:
 
         self._refresh()
         self._fade_to(self.target)
-        if not self.s["panel"]:
+        if not self.s["panel"] or BACKGROUND:
             self.root.withdraw()
+        self.truly = self._truly_link()
         self.root.after(100, self._poll)
         self.root.after(1000, self._keep_on_top)
         self.root.after(3000, self._watch_monitors)
@@ -427,6 +439,7 @@ class Dusk:
 
     def quit(self):
         save_settings(self.s)
+        self.truly.stop()
         self.hk.stop()
         try:
             self.sock.close()
@@ -452,8 +465,97 @@ class Dusk:
         else:
             self._fading = False
 
+    # -- Truly -------------------------------------------------------------------------------
+    def _truly_link(self) -> tl.Link:
+        A, Arg = tl.Action, tl.Arg
+        acts = [
+            A("status", "Says whether the screen is dimmed and how dark it is set.", "look", self._t_status, timeout_s=5),
+            A("dim", "Dims the screen to a set darkness (0 to 90 percent; 0 turns dimming off).", "change",
+              self._t_dim, {"percent": Arg("number", True, "how dark, 0 to 90 (40 is a good evening level)")}),
+            A("darker", "Makes the screen a bit darker.", "change", self._t_darker,
+              {"by": Arg("number", False, "how many percent darker (default 10)", 10)}),
+            A("brighter", "Makes the screen a bit brighter.", "change", self._t_brighter,
+              {"by": Arg("number", False, "how many percent brighter (default 10)", 10)}),
+            A("turn_on", "Turns dimming on at Dusk's last level.", "change", self._t_on, timeout_s=5),
+            A("turn_off", "Turns dimming off: full brightness. Dusk remembers the level.", "change", self._t_off,
+              timeout_s=5),
+            A("show_panel", "Opens Dusk's small control panel on screen.", "make", self._t_panel, timeout_s=5),
+        ]
+        link = tl.Link("dusk", "Dusk",
+                       "Dims Ian's screen with a click-through dark veil over every monitor. Truly can turn it "
+                       "on or off and set how dark it is.",
+                       TRULY_PORT, acts, app_dir=APP_DIR,
+                       start=sys.executable if getattr(sys, "frozen", False) else None,
+                       start_wait_s=15, close_after_idle_s=0,     # Truly leaves Dusk running: it holds the dimming
+                       truly_dir=str(self.s.get("truly_folder") or ""), on_quit=self._truly_quit)
+        if link.install():
+            link.serve()
+        return link
+
+    def _t_state(self) -> str:
+        lvl = round(self.s["level"] * 100)
+        return f"The screen is dimmed to {lvl}%." if self.s["on"] else \
+            f"Dimming is off (full brightness); the level is set to {lvl}% for when it's turned on."
+
+    def _t_status(self, a):
+        return ("Dimmed to %d%%" % round(self.s["level"] * 100)) if self.s["on"] else "Dimming is off", \
+            self._t_state() + (" Dusk's panel is open." if self.s["panel"] and self.root.state() == "normal" else "")
+
+    def _t_go(self, v: float, was: str) -> tuple[str, str]:
+        v = min(MAX_DIM, max(0.0, v))
+        if v <= 0.001:
+            self.s["on"] = False
+            self._fade_to(0.0)
+        else:
+            self.s["level"], self.s["on"] = round(v, 3), True
+            self._fade_to(self.s["level"])
+        self._refresh()
+        self._save_soon()
+        return (f"Dimmed to {round(v * 100)}%" if self.s["on"] else "Dimming off"), \
+            f"{self._t_state()} (Before: {was}) Ctrl+Alt+D toggles it."
+
+    def _t_dim(self, a):
+        p = a["percent"]
+        if p < 0 or p > 100:
+            raise tl.Failed("the darkness should be between 0 and 90 percent")
+        note = " (90% is the darkest Dusk goes, so the screen stays readable)" if p > MAX_DIM * 100 else ""
+        summary, out = self._t_go(p / 100, self._t_state())
+        return summary, out + note
+
+    def _t_darker(self, a):
+        base = self.s["level"] if self.s["on"] else 0.0
+        return self._t_go(base + abs(a["by"] or 10) / 100, self._t_state())
+
+    def _t_brighter(self, a):
+        if not self.s["on"]:
+            return "Already at full brightness", "Dimming is already off, so the screen is as bright as it gets."
+        return self._t_go(self.s["level"] - abs(a["by"] or 10) / 100, self._t_state())
+
+    def _t_on(self, a):
+        was = self._t_state()
+        if not self.s["on"]:
+            self.toggle()
+        return "Dimmed to %d%%" % round(self.s["level"] * 100), f"{self._t_state()} (Before: {was})"
+
+    def _t_off(self, a):
+        was = self._t_state()
+        if self.s["on"]:
+            self.toggle()
+        return "Dimming off", f"Dimming is off; full brightness. (Before: {was}) turn_on brings it back."
+
+    def _t_panel(self, a):
+        self.show_panel()
+        return "Opened Dusk's panel", "Dusk's panel is open on screen (Ctrl+Alt+Shift+D hides it)."
+
+    def _truly_quit(self, reason: str):
+        if self.s["on"]:
+            return False, "Dusk is staying open because the screen is dimmed (turn_off first to close it)."
+        self.root.after(300, self.quit)
+        return True, "Dusk is closing."
+
     # -- background chores -------------------------------------------------------------------
     def _poll(self):
+        self.truly.pump()
         while True:
             try:
                 k = self.q.get_nowait()
@@ -507,7 +609,7 @@ class Dusk:
 
 
 def main():
-    sock = claim_instance()
+    sock = claim_instance(poke=not BACKGROUND)
     if sock is None:
         return                    # already running; it has been asked to show its panel
     Dusk(sock).run()

@@ -31,6 +31,25 @@ Hotkeys work from anywhere, even while the panel is hidden:
 
 Launching Dusk again while it's running just brings its panel back, so a hidden Dusk is never lost.
 
+## Truly
+
+Truly (Ian's offline assistant) can use Dusk without its panel popping up. The first time Dusk runs, it writes
+`connections\dusk\truly-connection.toml` into Truly's folder (the `Truly` folder beside the toolkit's folder, or
+`"truly_folder"` in `dusk.json`), with a random secret made on this PC. Ian switches the connection on in Truly's
+dashboard (Tools → Connected apps). Dusk answers Truly on `http://127.0.0.1:47651`, and only with the right secret.
+
+When Truly needs Dusk and it isn't running, she starts it with `--truly-background`: no panel, and the screen undimmed until she asks. Truly
+doesn't close Dusk on her own after it's been idle, because Dusk is what keeps the screen dim. If she asks it to close, it does,
+unless the screen is still dimmed.
+
+| Command | What it does | Effect |
+|---|---|---|
+| `status` | Whether the screen is dimmed, and how dark | looks |
+| `dim` (percent) | Dims to 0–90 % (0 turns dimming off) | changes |
+| `darker`, `brighter` (by) | A bit darker or brighter (10 % by default) | changes |
+| `turn_on`, `turn_off` | Dimming on at the last level, or off | changes |
+| `show_panel` | Opens Dusk's panel | adds |
+
 ## Details
 
 - **Never fully black.** The darkest setting is 90 %, so you can always see enough to turn it off. If anything goes

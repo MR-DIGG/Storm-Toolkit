@@ -20,6 +20,9 @@ Hotkeys (work from anywhere, in game too):
     Ctrl+Alt+Shift+G    show / hide this panel
 
 Quitting Mono (or Mono closing for any reason) gives the screen its color back.
+
+Truly (Ian's assistant) can use Mono too: see truly_link.py and the README. Started with --truly-background,
+Mono shows no panel and starts with its mode Off, then does what Truly asks.
 """
 from __future__ import annotations
 
@@ -48,6 +51,11 @@ if not ICON_PATH.exists() and hasattr(sys, "_MEIPASS"):   # the exe carries its 
 PORT = 47643            # localhost single-instance port (Dusk 47641, Ward 47642)
 FADE_MS = 180
 CAPTURE_S = 5           # "Add the app in front": seconds to switch to the game
+TRULY_PORT = 47653      # Truly's requests (127.0.0.1 only); Storm 47650, Dusk 47651, Ward 47652
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # truly_link.py sits at the repo root
+import truly_link as tl  # noqa: E402
+BACKGROUND = tl.background_mode()
 
 DEFAULTS = {
     "mode": "auto",                                 # off | auto | always
@@ -465,15 +473,16 @@ def save_settings(s: dict) -> None:
         pass
 
 
-def claim_instance() -> socket.socket | None:
+def claim_instance(poke: bool = True) -> socket.socket | None:
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.bind(("127.0.0.1", PORT))
         return s
     except OSError:
         s.close()
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as c:
-            c.sendto(b"show", ("127.0.0.1", PORT))
+        if poke:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as c:
+                c.sendto(b"show", ("127.0.0.1", PORT))
         return None
 
 
@@ -572,6 +581,8 @@ class Mono:
         self.s = load_settings()
         if not CONFIG_PATH.exists():
             save_settings(self.s)
+        if BACKGROUND:
+            self.s["mode"] = "off"          # started by Truly: normal color until she asks
         self.root = tk.Tk()
         self.root.title(APP)
         self.root.configure(bg=BG)
@@ -612,8 +623,9 @@ class Mono:
         threading.Thread(target=self._listen, daemon=True).start()
 
         self._evaluate()
-        if not self.s["panel"]:
+        if not self.s["panel"] or BACKGROUND:
             self.root.withdraw()
+        self.truly = self._truly_link()
         self.root.after(50, self._poll)
         self.root.after(1000, self._heartbeat)
 
@@ -924,6 +936,7 @@ class Mono:
 
     def quit(self):
         save_settings(self.s)
+        self.truly.stop()
         self.film.destroy()
         self.filter.shape = None
         self.filter.close()                 # color back
@@ -934,8 +947,148 @@ class Mono:
             pass
         self.root.destroy()
 
+    # -- Truly ----------------------------------------------------------------------------------------
+    def _truly_link(self) -> tl.Link:
+        A, Arg = tl.Action, tl.Arg
+        looks = ", ".join(LOOKS)
+        acts = [
+            A("status", "Says Mono's mode, look, film settings and game list, and whether the screen is gray now.",
+              "look", self._t_status, timeout_s=5),
+            A("set_mode", "Sets Mono's mode: off (normal color), auto (gray only while one of Ian's games is in "
+              "front) or always (gray all the time).", "change", self._t_mode,
+              {"mode": Arg("text", True, "off, auto or always")}, timeout_s=5),
+            A("set_look", f"Picks how the screen looks while gray ({looks}), and optionally how strong.",
+              "change", self._t_look, {"look": Arg("text", True, f"one of: {looks}"),
+                                       "strength": Arg("number", False, "0 to 100 percent (100 = full)")},
+              timeout_s=5),
+            A("set_film", "Turns the 1959 film look (grain, flicker, dust and scratches) on or off while gray.",
+              "change", self._t_film, {"on": Arg("yes_no", True, "yes for the film look"),
+                                       "grain": Arg("number", False, "grain amount, 0 to 100 percent"),
+                                       "flicker": Arg("yes_no", False, "projector flicker on or off"),
+                                       "dust": Arg("yes_no", False, "dust and scratches on or off")}, timeout_s=5),
+            A("add_game", "Adds a game to the list that turns the screen gray in auto mode, by its program "
+              "name or by words in its window title.", "make", self._t_add_game,
+              {"exe": Arg("text", False, "the game's program name, e.g. marvel-win64-shipping.exe"),
+               "title_contains": Arg("text", False, "words in the game's window title, e.g. Marvel Rivals")},
+              timeout_s=5),
+            A("remove_game", "Removes a game from Mono's list.", "remove", self._t_remove_game,
+              {"game": Arg("text", True, "the program name or title words, as status lists them")}, timeout_s=5),
+            A("show_panel", "Opens Mono's control panel on screen.", "make", self._t_panel, timeout_s=5),
+        ]
+        link = tl.Link("mono", "Mono",
+                       "Turns Ian's screen black and white (or noir, sepia, cool) with Windows' own color "
+                       "filter, always or only while a game is in front, with an optional 1959 film look.",
+                       TRULY_PORT, acts, app_dir=APP_DIR,
+                       start=sys.executable if getattr(sys, "frozen", False) else None,
+                       start_wait_s=15, close_after_idle_s=0,     # Truly leaves Mono running: it holds the effect
+                       truly_dir=str(self.s.get("truly_folder") or ""), on_quit=self._truly_quit)
+        if link.install():
+            link.serve()
+        return link
+
+    def _t_games(self) -> str:
+        g = list(self.s["games"]) + [f"title contains \"{t}\"" for t in self.s.get("game_titles", [])]
+        return ", ".join(g) if g else "none"
+
+    def _t_now(self) -> str:
+        mode = {"off": "Off (normal color)", "auto": "Auto (gray while a listed game is in front)",
+                "always": "Always (gray all the time)"}[self.s["mode"]]
+        film = "off"
+        if self.s["film"]:
+            film = (f"on, grain {round(self.s['grain'] * 100)}%, flicker {'on' if self.s['flicker'] else 'off'}, "
+                    f"dust {'on' if self.s['dust'] else 'off'}")
+        return (f"Mode: {mode}. Look: {LOOKS[self.s['look']][0]} at {round(self.s['strength'] * 100)}% strength. "
+                f"Film look: {film}. The screen is {'gray' if self.gray else 'in color'} right now"
+                f"{' (' + self.why + ')' if self.why else ''}.")
+
+    def _t_status(self, a):
+        return f"Mode {self.s['mode']}; screen {'gray' if self.gray else 'in color'}", \
+            self._t_now() + f" Games: {self._t_games()}."
+
+    def _t_mode(self, a):
+        m = a["mode"].strip().lower()
+        m = {"on": "always", "gray": "always", "normal": "off", "color": "off"}.get(m, m)
+        if m not in ("off", "auto", "always"):
+            raise tl.Failed("the mode should be off, auto or always")
+        was = self.s["mode"]
+        self.set_mode(m)
+        return f"Mono mode: {m}", f"{self._t_now()} (It was {was}; Ctrl+Alt+G switches off and back.)"
+
+    def _t_look(self, a):
+        k = a["look"].strip().lower()
+        k = {"grey": "gray", "black and white": "gray", "bw": "gray"}.get(k, k)
+        if k not in LOOKS:
+            raise tl.Failed(f"the look should be one of {', '.join(LOOKS)}")
+        was = f"{LOOKS[self.s['look']][0]} at {round(self.s['strength'] * 100)}%"
+        self.set_look(k)
+        if a.get("strength") is not None:
+            self.set_strength(min(100.0, max(0.0, a["strength"])) / 100)
+        return f"Mono look: {LOOKS[k][0]}", f"{self._t_now()} (Before: {was}.)"
+
+    def _t_film(self, a):
+        self.s["film"] = bool(a["on"])
+        if a.get("grain") is not None:
+            self.s["grain"] = round(min(100.0, max(0.0, a["grain"])) / 100, 3)
+        for k in ("flicker", "dust"):
+            if a.get(k) is not None:
+                self.s[k] = bool(a[k])
+        self._flick = 1.0
+        self._preview()
+        self._evaluate()
+        self.filter.apply(self.filter.current)
+        self._save_soon()
+        return f"Film look {'on' if self.s['film'] else 'off'}", self._t_now()
+
+    def _t_add_game(self, a):
+        exe, title = (a.get("exe") or "").strip().lower(), (a.get("title_contains") or "").strip()
+        if not exe and not title:
+            raise tl.Failed("give the game's program name (exe) or words from its window title (title_contains)")
+        added = []
+        if exe:
+            if not exe.endswith(".exe"):
+                exe += ".exe"
+            if exe in BROWSERS or exe == "explorer.exe":
+                raise tl.Failed(f"{exe} isn't a game, so Mono won't add it")
+            if exe not in self.s["games"]:
+                self.s["games"].append(exe)
+                added.append(exe)
+        if title:
+            titles = self.s.setdefault("game_titles", [])
+            if title.lower() not in (t.lower() for t in titles):
+                titles.append(title)
+                added.append(f"title contains \"{title}\"")
+        self._draw_games()
+        self._evaluate()
+        self._save_soon()
+        if not added:
+            return "Already on the list", f"That game was already on Mono's list. Games: {self._t_games()}."
+        return f"Added {', '.join(added)}", f"Added {', '.join(added)}. Games: {self._t_games()}. remove_game undoes it."
+
+    def _t_remove_game(self, a):
+        g = a["game"].strip()
+        gl = g.lower()
+        for kind, key in (("exe", "games"), ("title", "game_titles")):
+            for v in list(self.s.get(key, [])):
+                if v.lower() in (gl, gl + ".exe") or (kind == "title" and gl in v.lower()):
+                    self.remove_game(kind, v)
+                    back = f"exe \"{v}\"" if kind == "exe" else f"title_contains \"{v}\""
+                    return f"Removed {v}", f"Removed {v} from Mono's games. Games now: {self._t_games()}. " \
+                                           f"add_game with {back} puts it back."
+        raise tl.Failed(f"'{g}' isn't on Mono's list (games: {self._t_games()})")
+
+    def _t_panel(self, a):
+        self.show_panel()
+        return "Opened Mono's panel", "Mono's panel is open on screen (Ctrl+Alt+Shift+G hides it)."
+
+    def _truly_quit(self, reason: str):
+        if self.s["mode"] != "off":
+            return False, f"Mono is staying open because its mode is {self.s['mode']} (set_mode off first to close it)."
+        self.root.after(300, self.quit)
+        return True, "Mono is closing."
+
     # -- loop -----------------------------------------------------------------------------------------
     def _poll(self):
+        self.truly.pump()
         again = False
         while True:
             try:
@@ -996,7 +1149,7 @@ class Mono:
 
 
 def main():
-    sock = claim_instance()
+    sock = claim_instance(poke=not BACKGROUND)
     if sock is None:
         return
     Mono(sock).run()

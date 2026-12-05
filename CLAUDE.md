@@ -5,6 +5,13 @@ Ian's three helper apps for Windows, launched from Storm's Hive (repo MR-DIGG/St
 Each is one stdlib-only Python file (Tkinter + ctypes) with its icon (`.png`, SVG source) and a `.bat` launcher.
 Each app's README is the user-facing manual; keep it up to date when controls change.
 
+- `truly_link.py` (repo root) connects each app to Truly, Ian's offline assistant: it writes
+  `<Truly>/connections/<app>/truly-connection.toml` (random secret, made on first run) and serves 127.0.0.1
+  (Storm 47650, Dusk 47651, Ward 47652, Mono 47653). Identical copy in MR-DIGG/Storm-Desktop; change both together.
+  Each app's commands are in its `_truly_link()` / `_t_*` methods; keep effects honest and the README tables current.
+  Changing a command list rewrites the .toml, which switches that connection off until Ian approves it again.
+  `--truly-background` = started by Truly: no panel, effect off until asked. The build passes `--paths` so
+  PyInstaller finds it.
 - Settings live next to the script or exe (`APP_DIR`): `dusk.json`, `mono.json`, `ward.json`, `ward.log`.
   These are personal and gitignored. Never commit them.
 - Single-instance via localhost UDP ports: Dusk 47641, Ward 47642, Mono 47643.

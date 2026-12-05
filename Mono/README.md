@@ -43,6 +43,27 @@ game, use **+ Add the app in front** while the game is running and it'll pick up
 If the grain or the gray drops out in game, set the game's display mode to **Borderless** / **Windowed
 fullscreen**. True exclusive fullscreen skips the Windows compositor, and with it both layers.
 
+## Truly
+
+Truly (Ian's offline assistant) can use Mono without its panel popping up. The first time Mono runs, it writes
+`connections\mono\truly-connection.toml` into Truly's folder (the `Truly` folder beside the toolkit's folder, or
+`"truly_folder"` in `mono.json`), with a random secret made on this PC. Ian switches the connection on in Truly's
+dashboard (Tools → Connected apps). Mono answers Truly on `http://127.0.0.1:47653`, and only with the right secret.
+
+When Truly needs Mono and it isn't running, she starts it with `--truly-background`: no panel, and its mode Off until she asks. Truly
+doesn't close Mono on her own after it's been idle, because Mono is what keeps the screen gray. If she asks it to close, it does,
+unless its mode is Auto or Always.
+
+| Command | What it does | Effect |
+|---|---|---|
+| `status` | Mode, look, film settings, game list, and whether the screen is gray now | looks |
+| `set_mode` (mode) | Off, Auto or Always | changes |
+| `set_look` (look, strength) | Gray, Noir, Sepia or Cool, and how strong | changes |
+| `set_film` (on, grain, flicker, dust) | The 1959 film look on or off, and its parts | changes |
+| `add_game` (exe or title_contains) | Adds a game that turns the screen gray in Auto | adds |
+| `remove_game` (game) | Takes a game off the list | removes |
+| `show_panel` | Opens Mono's panel | adds |
+
 ## Details
 
 - **Grain** is 8 random tiles of film-like noise, shuffled across the screen 24 times a second, so it never
