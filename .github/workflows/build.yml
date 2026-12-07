@@ -112,6 +112,7 @@ jobs:
         with:
           name: storm-toolkit-exes
           path: dist/*.exe
+          retention-days: 3
       - name: Publish release
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         shell: pwsh
